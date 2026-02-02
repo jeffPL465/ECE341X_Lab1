@@ -74,8 +74,34 @@ def get_gpu_info(device_index: int = 0) -> Dict[str, Any]:
 
     Tip: use _run("nvidia-smi ...") and torch.cuda.get_device_properties.
     """
-    # TODO-STUDENT: implement
-    raise NotImplementedError("Implement get_gpu_info() in python/gpu_utils.py")
+    # Gather all GPU/runtime details into one dictionary.
+    info: Dict[str, Any] = {}
+    if torch is not None:
+        # PyTorch version in this environment.
+        info["torch_version"] = getattr(torch, "__version__", None)
+        # CUDA version that PyTorch was built with.
+        info["torch_cuda_version"] = getattr(torch.version, "cuda", None)
+        # Whether CUDA is usable right now.
+        info["cuda_available"] = torch.cuda.is_available()
+        if torch.cuda.is_available():
+            try:
+                # Ask CUDA for the selected GPU's properties.
+                props = torch.cuda.get_device_properties(device_index)
+                # Friendly GPU name (e.g., "A100").
+                info["device_name"] = props.name
+                # Total GPU memory in bytes.
+                info["total_memory_bytes"] = int(props.total_memory)
+            except Exception:
+                pass
+
+    # Best-effort current utilization/memory/power via nvidia-smi.
+    info["nvidia_smi_query"] = _run(
+        "nvidia-smi --query-gpu=utilization.gpu,utilization.memory,"
+        "memory.total,memory.used,power.draw --format=csv,noheader,nounits"
+    )
+    # Full nvidia-smi output for a complete snapshot.
+    info["nvidia_smi_full"] = _run("nvidia-smi")
+    return info
 
 
 def get_power_watts(device_index: int = 0) -> Optional[float]:
@@ -113,8 +139,51 @@ def get_current_energy(device_index: int = 0, reset_baseline: bool = False) -> D
       - method (string)
       - optionally power_watts, elapsed_s
     """
-    # TODO-STUDENT: implement
-    raise NotImplementedError("Implement get_current_energy() in python/gpu_utils.py")
+    global _BASELINE_ENERGY_MJ, _BASELINE_TIME_S
+
+    # Best-effort ensure NVML is ready (if available).
+    if _HAS_NVML:
+        _nvml_ensure_init(device_index)
+
+    # Reset baseline timestamps/energy if requested by caller.
+    if reset_baseline or _BASELINE_TIME_S is None:
+        _BASELINE_TIME_S = time.time()
+        if _HAS_NVML:
+            try:
+                _BASELINE_ENERGY_MJ = nvmlDeviceGetTotalEnergyConsumption(_HANDLE)
+            except Exception:
+                _BASELINE_ENERGY_MJ = None
+        else:
+            _BASELINE_ENERGY_MJ = None
+
+    # If NVML provides total energy, use the delta for exact Joules.
+    if _HAS_NVML and _BASELINE_ENERGY_MJ is not None:
+        try:
+            current_mj = nvmlDeviceGetTotalEnergyConsumption(_HANDLE)
+            joules = float(current_mj - _BASELINE_ENERGY_MJ) / 1000.0
+            return {"joules": joules, "method": "nvml_total_energy_mj"}
+        except Exception:
+            pass
+
+    # Fallback: estimate energy = average power * elapsed time.
+    power_watts = get_power_watts(device_index)
+    elapsed_s = None
+    if _BASELINE_TIME_S is not None:
+        elapsed_s = time.time() - _BASELINE_TIME_S
+    if power_watts is None or elapsed_s is None:
+        return {
+            "joules": None,
+            "method": "power_times_time_approx",
+            "power_watts": power_watts,
+            "elapsed_s": elapsed_s,
+        }
+    joules = float(power_watts) * float(elapsed_s)
+    return {
+        "joules": joules,
+        "method": "power_times_time_approx",
+        "power_watts": power_watts,
+        "elapsed_s": elapsed_s,
+    }
 
 
 def nvml_shutdown() -> None:
